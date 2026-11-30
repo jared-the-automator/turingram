@@ -37,7 +37,8 @@ describe('stitchTracks', () => {
     if (r.status !== 0) throw new Error(String(r.stderr));
     return p;
   };
-  const channels = (p: string) => Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=channels', '-of', 'csv=p=0', p]).stdout.toString().trim());
+  // Channel count from the WAV header; CI runners have no ffprobe.
+  const channels = (p: string) => fs.readFileSync(p).readUInt16LE(22);
 
   beforeAll(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'turingram-stitch-')); });
   afterAll(() => { fs.rmSync(dir, { recursive: true, force: true }); });
