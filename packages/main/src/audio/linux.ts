@@ -159,13 +159,54 @@ async function findPlaybackSink(): Promise<string | null> {
   return pickPlaybackSink(inputs.stdout, sinks.stdout, path.basename(process.execPath), EC_SINK);
 }
 
+// What one capture segment is recording from.
+export interface CaptureRoute {
+  // The physical microphone: the EC module's master while echo cancellation
+  // runs, else the source captured directly. '' when nothing resolved.
+  micDevice: string;
+  // The sink whose monitor the sys channel records. null when sys never opened.
+  sysSink: string | null;
+}
+
+// Decides whether the live devices have moved away from what the current
+// segment records. Pure for testing.
+//
+// A segment is pinned to devices chosen at record start. On 2026-11 the user
+// put on a USB headset mid-call: the default source became the headset mic and
+// the call's playback moved to the headset sink. The recording kept the laptop
+// mic and the old sink's monitor, so the far end went silent, the remote-silence
+// rule ended the meeting five minutes later, and the rest of the call was lost.
+// An empty observation means "no opinion" (nothing playing, a default that is
+// our own EC node) and never causes a switch.
+export function routeChanged(
+  current: CaptureRoute,
+  observed: { micDevice: string; playbackSink: string | null },
+): boolean {
+  if (observed.micDevice && observed.micDevice !== current.micDevice) return true;
+  if (observed.playbackSink && observed.playbackSink !== current.sysSink) return true;
+  return false;
+}
+
+// One continuous pair of ffmpeg captures. A device switch closes the current
+// segment and opens the next; stop() stitches them back into one recording.
+interface Segment {
+  mic: ReturnType<typeof spawn> | null;
+  sys: ReturnType<typeof spawn> | null;
+  micPath: string;
+  sysPath: string;
+  // The sys capture is running or ended cleanly. False after it died
+  // mid-segment, so a truncated track is not joined.
+  hasSys: boolean;
+  route: CaptureRoute;
+  openedAt: number;
+  // Closed on purpose by a device switch, so its exit is not an error.
+  retiring: boolean;
+}
+
 export class LinuxAudioCapture implements AudioCaptureSession {
-  private micProcess: ReturnType<typeof spawn> | null = null;
-  private sysProcess: ReturnType<typeof spawn> | null = null;
-  private micPath = '';
-  private sysPath = '';
+  private segments: Segment[] = [];
+  private ts = 0;
   private outputPath = '';
-  private hasSys = false;
   private ecModuleId: string | null = null;
   private prevDefaultSink: string | null = null;
   private handlers = new Map<string, Array<(arg: unknown) => void>>();
@@ -178,9 +219,25 @@ export class LinuxAudioCapture implements AudioCaptureSession {
   // by the same handler that was looking for silencedetect events.
   private micStderr = '';
   private silenceCheckInterval: ReturnType<typeof setInterval> | null = null;
+  private deviceWatchInterval: ReturnType<typeof setInterval> | null = null;
+  // The device switch in progress, so stop() can wait for it and the watcher
+  // does not start a second one.
+  private switching: Promise<void> | null = null;
+  // The changed route seen on the previous poll. A switch needs the same
+  // change on two polls in a row: a USB headset enumerates several profiles in
+  // the first second, and following each one would cut the audio each time.
+  private pendingRoute: string | null = null;
   private lastAutostopEmit = 0;
   private readonly SILENCE_CHECK_INTERVAL_MS = 5_000;
   private readonly AUTOSTOP_RETRY_MS = 60_000;
+  private readonly DEVICE_POLL_MS = 2_000;
+  // A capture that exits sooner than this after it opened could not use its
+  // device. Restarting it would loop, so report the error.
+  private readonly MIN_SEGMENT_MS = 5_000;
+
+  private get current(): Segment | undefined {
+    return this.segments[this.segments.length - 1];
+  }
 
   // deviceId is a PulseAudio source name chosen in Settings. It anchors the echo
   // canceller and, failing that, is captured directly. Empty/absent means "use
@@ -209,10 +266,8 @@ export class LinuxAudioCapture implements AudioCaptureSession {
   async start(): Promise<void> {
     const dir = path.join(this.dataDir, 'recordings');
     fs.mkdirSync(dir, { recursive: true });
-    const ts = Date.now();
-    this.micPath = path.join(dir, `${ts}_mic.wav`);
-    this.sysPath = path.join(dir, `${ts}_sys.wav`);
-    this.outputPath = path.join(dir, `${ts}.wav`);
+    this.ts = Date.now();
+    this.outputPath = path.join(dir, `${this.ts}.wav`);
 
     // Clear any EC module left over from a crashed session, then try to set up
     // echo cancellation. ec is null when unavailable → fall back to direct capture.
@@ -222,25 +277,56 @@ export class LinuxAudioCapture implements AudioCaptureSession {
 
     // Mic: echo-cancelled source if available, else the selected input directly
     // ('default' only when nothing could be resolved at all).
-    const micSource = ec ? ec.micSource : (chosenMic || 'default');
-    this.micProcess = spawn(ffmpegPath(), [
+    await this.openSegment(
+      ec ? ec.micSource : (chosenMic || 'default'),
+      chosenMic,
+      ec?.sysMonitor ?? null,
+    );
+    this.startSilenceCheck();
+    this.startDeviceWatch();
+  }
+
+  // Spawns one mic + sys capture pair and makes it the current segment.
+  // fallbackMonitor is used when no playback stream exists yet.
+  private async openSegment(micSource: string, micDevice: string, fallbackMonitor: string | null): Promise<Segment> {
+    const n = this.segments.length;
+    const dir = path.dirname(this.outputPath);
+    const suffix = n === 0 ? '' : `_${n}`;
+    const seg: Segment = {
+      mic: null,
+      sys: null,
+      micPath: path.join(dir, `${this.ts}_mic${suffix}.wav`),
+      sysPath: path.join(dir, `${this.ts}_sys${suffix}.wav`),
+      hasSys: false,
+      route: { micDevice, sysSink: null },
+      openedAt: Date.now(),
+      retiring: false,
+    };
+    this.segments.push(seg);
+    this.micStderr = '';
+
+    seg.mic = spawn(ffmpegPath(), [
       '-f', 'pulse', '-i', micSource,
       '-af', 'silencedetect=noise=-35dB:d=2',
       '-ar', '16000', '-ac', '1',
-      '-y', this.micPath,
+      '-y', seg.micPath,
     ], { stdio: ['pipe', 'ignore', 'pipe'] });
-    this.micProcess.on('error', (err) => this.emit('error', err));
+    seg.mic.on('error', (err) => this.emit('error', err));
     // ffmpeg dying mid-recording (device unplugged, PipeWire restart) must not
     // be silent — every second after it is audio the user thinks was captured.
-    this.micProcess.on('close', (code) => {
-      if (!this.stopping && code !== 0) {
-        this.emit('error', new Error(`microphone capture stopped unexpectedly (ffmpeg exit ${code})`));
-      }
+    // A mic that ran for a while lost its device, so follow the devices to
+    // wherever they are now. The error goes out only when that fails.
+    seg.mic.on('close', (code) => {
+      if (this.stopping || seg.retiring || code === 0) return;
+      const err = new Error(`microphone capture stopped unexpectedly (ffmpeg exit ${code})`);
+      if (Date.now() - seg.openedAt < this.MIN_SEGMENT_MS) { this.emit('error', err); return; }
+      this.logRoute(`mic capture exited (code ${code}); re-resolving devices`);
+      void this.switchRoute(null).catch(() => this.emit('error', err));
     });
-    this.micProcess.stderr?.on('data', (chunk: Buffer) => {
+    seg.mic.stderr?.on('data', (chunk: Buffer) => {
       const text = chunk.toString();
-      this.micStderr = (this.micStderr + text).slice(-2000);
-      this.parseSilenceEvent(text, 'mic');
+      if (seg === this.current) this.micStderr = (this.micStderr + text).slice(-2000);
+      if (seg === this.current) this.parseSilenceEvent(text, 'mic');
     });
 
     // System audio: monitor of whichever sink the audio ACTUALLY plays through,
@@ -252,39 +338,130 @@ export class LinuxAudioCapture implements AudioCaptureSession {
     // mic-only recording) and wait for the monitor source to actually exist
     // before capturing.
     try {
-      const streamSink = await findPlaybackSink().catch(() => null);
-      const monitor = streamSink && SAFE_PA_NAME.test(streamSink)
+      const streamSink = await this.observedPlaybackSink();
+      const monitor = streamSink
         ? `${streamSink}.monitor`
-        : (ec?.sysMonitor ?? await resolveDefaultMonitor());
+        : (fallbackMonitor ?? await resolveDefaultMonitor());
       if (monitor) {
         await waitForSource(monitor, 2000);
-        this.sysProcess = spawn(ffmpegPath(), [
+        seg.route.sysSink = monitor.replace(/\.monitor$/, '');
+        seg.sys = spawn(ffmpegPath(), [
           '-f', 'pulse', '-i', monitor,
           '-af', 'silencedetect=noise=-35dB:d=2',
           '-ar', '16000', '-ac', '1',
-          '-y', this.sysPath,
+          '-y', seg.sysPath,
         ], { stdio: ['pipe', 'ignore', 'pipe'] });
-        this.sysProcess.on('error', () => { this.hasSys = false; });
-        this.sysProcess.on('close', (code) => {
+        seg.sys.on('error', () => { seg.hasSys = false; });
+        seg.sys.on('close', (code) => {
           // System-audio capture died mid-recording: keep going mic-only, but
           // flag it so stop() doesn't try to join a truncated sys track.
-          if (!this.stopping && code !== 0) this.hasSys = false;
+          if (this.stopping || seg.retiring || code === 0) return;
+          seg.hasSys = false;
+          if (Date.now() - seg.openedAt >= this.MIN_SEGMENT_MS) {
+            this.logRoute(`sys capture exited (code ${code}); re-resolving devices`);
+            void this.switchRoute(null).catch(() => { /* stays mic-only */ });
+          }
         });
-        this.sysProcess.stderr?.on('data', (chunk: Buffer) => {
-          this.parseSilenceEvent(chunk.toString(), 'sys');
+        seg.sys.stderr?.on('data', (chunk: Buffer) => {
+          if (seg === this.current) this.parseSilenceEvent(chunk.toString(), 'sys');
         });
-        this.hasSys = true;
+        seg.hasSys = true;
       }
     } catch { /* system audio unavailable — mic only */ }
+    this.logRoute(`segment ${n}: mic=${micSource}${micSource !== micDevice ? ` (master ${micDevice || 'default'})` : ''} sys=${seg.route.sysSink ?? 'none'}`);
+    return seg;
+  }
 
-    this.startSilenceCheck();
+  // The sink the call is playing to, or null when there is no clear answer.
+  private async observedPlaybackSink(): Promise<string | null> {
+    const sink = await findPlaybackSink().catch(() => null);
+    if (!sink || !SAFE_PA_NAME.test(sink)) return null;
+    // A stream can report our EC sink for a moment after the module is gone.
+    if (sink === EC_SINK && !this.ecModuleId) return null;
+    return sink;
+  }
+
+  // The mic a fresh recording would choose now. '' when the answer is our own
+  // EC node, so the watcher cannot chase itself.
+  private async observedMic(): Promise<string> {
+    const mic = await this.resolveMicSource();
+    return mic === EC_SOURCE ? '' : mic;
+  }
+
+  private startDeviceWatch(): void {
+    this.deviceWatchInterval = setInterval(() => {
+      if (this.stopping || this.switching) return;
+      void this.pollDevices().catch(() => { /* pactl hiccup; next poll retries */ });
+    }, this.DEVICE_POLL_MS);
+  }
+
+  private async pollDevices(): Promise<void> {
+    const seg = this.current;
+    if (!seg) return;
+    const observed = { micDevice: await this.observedMic(), playbackSink: await this.observedPlaybackSink() };
+    if (this.stopping || this.switching || seg !== this.current) return;
+    if (!routeChanged(seg.route, observed)) { this.pendingRoute = null; return; }
+    const key = `${observed.micDevice}|${observed.playbackSink ?? ''}`;
+    if (this.pendingRoute !== key) { this.pendingRoute = key; return; }
+    this.pendingRoute = null;
+    const moved = (from: string, to: string | null) => (to && to !== from ? `${from || 'default'} → ${to}` : `${from || 'default'} (same)`);
+    this.logRoute(`devices changed: mic ${moved(seg.route.micDevice, observed.micDevice)}, playback ${moved(seg.route.sysSink ?? 'none', observed.playbackSink)}`);
+    await this.switchRoute(observed.micDevice || null).catch((err: Error) => {
+      this.logRoute(`switch failed: ${err.message}`);
+    });
+  }
+
+  // Close the current segment and open one on the devices in use now.
+  // micDevice null means "resolve it again".
+  //
+  // Echo cancellation is not rebuilt. A mid-call switch is a person putting on
+  // headphones, and headphones have no speaker echo to cancel. Rebuilding it
+  // would also herd the call's playback back onto the EC sink, which forwards
+  // to the speakers the person just moved away from.
+  private switchRoute(micDevice: string | null): Promise<void> {
+    if (this.switching) return this.switching;
+    const run = (async () => {
+      const old = this.current;
+      if (old) old.retiring = true;
+      await this.teardownEchoCancel();
+      await new Promise(r => setTimeout(r, 300)); // let moved streams settle
+      const mic = micDevice ?? (await this.observedMic());
+      if (this.stopping) return;
+      const seg = await this.openSegment(mic || 'default', mic, null);
+      this.micSilentSince = null;
+      this.sysSilentSince = null;
+      if (old) {
+        await Promise.all([stopFfmpeg(old.mic), stopFfmpeg(old.sys)]);
+        old.mic = null;
+        old.sys = null;
+      }
+      // Wait out the short window in which a new capture can fail to open.
+      await new Promise(r => setTimeout(r, 1500));
+      if (seg.mic && (seg.mic.exitCode !== null || seg.mic.signalCode !== null) && !this.stopping) {
+        throw new Error(`replacement microphone capture on ${mic || 'default'} exited`);
+      }
+    })();
+    this.switching = run.finally(() => { this.switching = null; });
+    return this.switching;
+  }
+
+  // One line per routing decision, beside the other logs in userData. Device
+  // plug events are what separate a good recording from a bad one, and nothing
+  // else records them.
+  private logRoute(line: string): void {
+    try {
+      fs.appendFileSync(path.join(this.dataDir, 'capture-routing.log'), `[${new Date().toISOString()}] ${line}\n`);
+    } catch { /* best effort */ }
   }
 
   captureFailure(): string | null {
     // stop() kills these deliberately, and a WAV finalized on the way out is
     // briefly indistinguishable from one that was never written.
-    if (this.stopping) return null;
-    if (!captureIsDead([this.micProcess, this.sysProcess], [this.micPath, this.sysPath])) return null;
+    if (this.stopping || this.switching) return null;
+    const seg = this.current;
+    if (!seg) return null;
+    const paths = this.segments.flatMap(s => [s.micPath, s.sysPath]);
+    if (!captureIsDead([seg.mic, seg.sys], paths)) return null;
     return captureFailureReason(this.micStderr);
   }
 
@@ -294,54 +471,94 @@ export class LinuxAudioCapture implements AudioCaptureSession {
       clearInterval(this.silenceCheckInterval);
       this.silenceCheckInterval = null;
     }
+    if (this.deviceWatchInterval !== null) {
+      clearInterval(this.deviceWatchInterval);
+      this.deviceWatchInterval = null;
+    }
+    await this.switching?.catch(() => { /* the segments on disk are what count */ });
     this.micSilentSince = null;
     this.sysSilentSince = null;
-    await stopFfmpeg(this.micProcess);
-    this.micProcess = null;
-    if (this.sysProcess) {
-      await stopFfmpeg(this.sysProcess);
-      this.sysProcess = null;
+    for (const seg of this.segments) {
+      await stopFfmpeg(seg.mic);
+      seg.mic = null;
+      await stopFfmpeg(seg.sys);
+      seg.sys = null;
     }
     // Restore audio routing and unload the EC module before anything else.
     await this.teardownEchoCancel();
 
+    if (this.segments.length > 1) return this.stitchSegments();
+    const seg = this.segments[0];
+    const micPath = seg?.micPath ?? '';
+    const sysPath = seg?.sysPath ?? '';
+
     // A 44-byte file is a bare WAV header — ffmpeg started and captured nothing.
-    const usable = (p: string) => fs.existsSync(p) && fs.statSync(p).size > 44;
-    const micUsable = usable(this.micPath);
-    const sysUsable = this.hasSys && usable(this.sysPath);
+    const micUsable = usableWav(micPath);
+    const sysUsable = !!seg?.hasSys && usableWav(sysPath);
 
     if (micUsable && sysUsable) {
       try {
-        await joinStereo(this.micPath, this.sysPath, this.outputPath);
+        await joinStereo(micPath, sysPath, this.outputPath);
       } catch {
         // Join failed (truncated sys track etc.) — salvage the mic recording
         // rather than losing the whole meeting.
-        fs.renameSync(this.micPath, this.outputPath);
-        if (fs.existsSync(this.sysPath)) fs.unlinkSync(this.sysPath);
+        fs.renameSync(micPath, this.outputPath);
+        if (fs.existsSync(sysPath)) fs.unlinkSync(sysPath);
         return { audioPath: this.outputPath, isStereo: false };
       }
-      fs.unlinkSync(this.micPath);
-      fs.unlinkSync(this.sysPath);
+      fs.unlinkSync(micPath);
+      fs.unlinkSync(sysPath);
       return { audioPath: this.outputPath, isStereo: true };
     }
     if (micUsable) {
-      fs.renameSync(this.micPath, this.outputPath);
-      if (fs.existsSync(this.sysPath)) fs.unlinkSync(this.sysPath);
+      fs.renameSync(micPath, this.outputPath);
+      if (fs.existsSync(sysPath)) fs.unlinkSync(sysPath);
       return { audioPath: this.outputPath, isStereo: false };
     }
     if (sysUsable) {
       // Mic ffmpeg never wrote anything (spawn failed, device vanished at
       // start). The far end alone is still the meeting — keep it.
-      fs.renameSync(this.sysPath, this.outputPath);
-      if (fs.existsSync(this.micPath)) fs.unlinkSync(this.micPath);
+      fs.renameSync(sysPath, this.outputPath);
+      if (fs.existsSync(micPath)) fs.unlinkSync(micPath);
       return { audioPath: this.outputPath, isStereo: false };
     }
     // Nothing was captured. This used to be an unguarded renameSync that threw
     // ENOENT; throw something the pipeline can show and act on instead.
-    for (const p of [this.micPath, this.sysPath]) {
-      if (fs.existsSync(p)) { try { fs.unlinkSync(p); } catch { /* best effort */ } }
+    for (const p of [micPath, sysPath]) {
+      if (p && fs.existsSync(p)) { try { fs.unlinkSync(p); } catch { /* best effort */ } }
     }
     throw new Error('Recording produced no audio — the capture process never started.');
+  }
+
+  // Joins the segments of a recording that switched devices into one file.
+  private async stitchSegments(): Promise<CaptureResult> {
+    const parts = this.segments.map(s => ({
+      mic: usableWav(s.micPath) ? s.micPath : null,
+      sys: s.hasSys && usableWav(s.sysPath) ? s.sysPath : null,
+    }));
+    const all = this.segments.flatMap(s => [s.micPath, s.sysPath]);
+    const cleanup = (keep: string) => {
+      for (const p of all) {
+        if (p !== keep && fs.existsSync(p)) { try { fs.unlinkSync(p); } catch { /* best effort */ } }
+      }
+    };
+    if (!parts.some(p => p.mic || p.sys)) {
+      cleanup('');
+      throw new Error('Recording produced no audio — the capture process never started.');
+    }
+    try {
+      const result = await stitchTracks(parts, this.outputPath);
+      cleanup('');
+      return result;
+    } catch (err) {
+      // Stitching failed. Keep the largest single file rather than nothing.
+      this.logRoute(`stitch failed: ${(err as Error).message}`);
+      const files = parts.flatMap(p => [p.mic, p.sys]).filter((p): p is string => !!p);
+      const largest = files.sort((a, b) => fs.statSync(b).size - fs.statSync(a).size)[0];
+      fs.renameSync(largest, this.outputPath);
+      cleanup(largest);
+      return { audioPath: this.outputPath, isStereo: false, warning: 'The recording switched audio devices and could not be joined back together; only the longest part was kept.' };
+    }
   }
 
   // Loads module-echo-cancel and routes system audio through its sink so the AEC
@@ -428,7 +645,7 @@ export class LinuxAudioCapture implements AudioCaptureSession {
       const silence = {
         micSilentSince: this.micSilentSince,
         sysSilentSince: this.sysSilentSince,
-        hasSys: this.hasSys,
+        hasSys: this.current?.hasSys ?? false,
         sysEverAudible: this.sysEverAudible,
       };
       const now = Date.now();
@@ -523,6 +740,102 @@ async function joinStereo(micPath: string, sysPath: string, outPath: string): Pr
     ]);
     proc.on('error', reject);
     proc.on('close', code => code === 0 ? resolve() : reject(new Error(`ffmpeg join failed: ${code}`)));
+  });
+}
+
+// A 44-byte file is a bare WAV header — ffmpeg started and captured nothing.
+function usableWav(p: string): boolean {
+  return !!p && fs.existsSync(p) && fs.statSync(p).size > 44;
+}
+
+// Builds one recording from the segments of a capture that switched devices.
+// Each channel is concatenated in segment order. A segment missing a channel,
+// or with one channel shorter than the other, is padded with silence to that
+// segment's length, so the two channels stay aligned in time across switches.
+// Stereo when any segment has both a mic and a sys track; else mono from
+// whichever channel exists.
+//
+// The bundled ffmpeg is built without the concat filter, so ffmpeg only
+// normalises each part to raw 16 kHz mono s16 and Node appends the bytes.
+export async function stitchTracks(
+  parts: Array<{ mic: string | null; sys: string | null }>,
+  outPath: string,
+): Promise<CaptureResult> {
+  const anyMic = parts.some(p => p.mic);
+  const anySys = parts.some(p => p.sys);
+  const durs = parts.map(p => Math.max(p.mic ? wavDurationSec(p.mic) : 0, p.sys ? wavDurationSec(p.sys) : 0));
+  const channels: Array<'mic' | 'sys'> = anyMic && anySys ? ['mic', 'sys'] : anyMic ? ['mic'] : ['sys'];
+
+  const tracks: string[] = [];
+  const temps: string[] = [];
+  try {
+    for (const ch of channels) {
+      const track = `${outPath}.${ch}.wav`;
+      temps.push(track);
+      const fd = fs.openSync(track, 'w');
+      try {
+        fs.writeSync(fd, Buffer.alloc(44)); // header written once the length is known
+        let dataBytes = 0;
+        for (let i = 0; i < parts.length; i++) {
+          const bytes = Math.round(durs[i] * 16000) * 2;
+          if (bytes <= 0) continue;
+          const file = parts[i][ch];
+          let pcm = Buffer.alloc(0);
+          if (file) {
+            const raw = `${track}.${i}.raw`;
+            temps.push(raw);
+            await runFfmpeg(['-i', file, '-af', 'aresample=16000', '-ac', '1', '-f', 's16le', '-acodec', 'pcm_s16le', '-y', raw]);
+            pcm = fs.readFileSync(raw);
+            fs.unlinkSync(raw);
+          }
+          // Pad or trim to the segment length so the channels stay aligned.
+          const chunk = pcm.length >= bytes ? pcm.subarray(0, bytes) : Buffer.concat([pcm, Buffer.alloc(bytes - pcm.length)]);
+          fs.writeSync(fd, chunk);
+          dataBytes += chunk.length;
+        }
+        fs.writeSync(fd, wavHeader(dataBytes), 0, 44, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      tracks.push(track);
+    }
+    if (tracks.length === 2) {
+      await joinStereo(tracks[0], tracks[1], outPath);
+    } else {
+      fs.renameSync(tracks[0], outPath);
+    }
+    return { audioPath: outPath, isStereo: tracks.length === 2 };
+  } finally {
+    for (const t of temps) {
+      if (t !== outPath && fs.existsSync(t)) { try { fs.unlinkSync(t); } catch { /* best effort */ } }
+    }
+  }
+}
+
+// Canonical 44-byte header for 16 kHz mono 16-bit PCM.
+function wavHeader(dataBytes: number): Buffer {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0);
+  h.writeUInt32LE(36 + dataBytes, 4);
+  h.write('WAVE', 8);
+  h.write('fmt ', 12);
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20);      // PCM
+  h.writeUInt16LE(1, 22);      // mono
+  h.writeUInt32LE(16000, 24);
+  h.writeUInt32LE(32000, 28);  // byte rate
+  h.writeUInt16LE(2, 32);      // block align
+  h.writeUInt16LE(16, 34);
+  h.write('data', 36);
+  h.writeUInt32LE(dataBytes, 40);
+  return h;
+}
+
+function runFfmpeg(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath(), ['-v', 'error', ...args]);
+    proc.on('error', reject);
+    proc.on('close', code => code === 0 ? resolve() : reject(new Error(`ffmpeg exit ${code}`)));
   });
 }
 
