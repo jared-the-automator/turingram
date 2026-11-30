@@ -37,6 +37,18 @@ for (const key of ['com.apple.security.cs.allow-jit', 'com.apple.security.cs.all
   }
 }
 
+// electron-builder packs the production dependencies of the ROOT package.json
+// only. A runtime dependency declared in packages/main alone is absent from the
+// asar: @google/genai shipped that way in v0.1.0, and every summary failed with
+// ERR_MODULE_NOT_FOUND while the dev build worked.
+const rootDeps = require(path.join(__dirname, '../package.json')).dependencies || {};
+const mainDeps = require(path.join(__dirname, '../packages/main/package.json')).dependencies || {};
+const missing = Object.keys(mainDeps).filter(d => !(d in rootDeps));
+if (missing.length) {
+  console.error(`packages/main runtime dependencies missing from the root package.json (not packaged): ${missing.join(', ')}`);
+  process.exit(1);
+}
+
 if (validate(config)) {
   console.log('electron-builder.config.js: valid');
   process.exit(0);
