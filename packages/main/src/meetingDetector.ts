@@ -1,3 +1,4 @@
+import path from 'path';
 import { spawn, exec, execFile } from 'child_process';
 import { promisify } from 'util';
 
@@ -219,6 +220,10 @@ export class PulseSource implements SignalSource {
   // call starting right after the restart is still caught.
   private readonly RESUBSCRIBE_MS = 5000;
 
+  // application.process.binary of our own streams: the packaged executable's
+  // name ("turingram-workspace"), or "electron" in development.
+  constructor(private ownBinary: string = path.basename(process.execPath)) {}
+
   start(onChange: () => void): void {
     if (this.sub) return;
     this.stopped = false;
@@ -261,12 +266,14 @@ export class PulseSource implements SignalSource {
       execAsync('pactl list source-outputs').then(r => r.stdout).catch(() => ''),
       execAsync('pactl list sink-inputs').then(r => r.stdout).catch(() => ''),
     ]);
-    // Mic captures = source-outputs on a real input (not a monitor). We do not
-    // need to exclude our own recorder here: detection is gated off while
-    // recording, so the recorder's own streams never reach this path.
+    // Mic captures = source-outputs on a real input (not a monitor). Our own
+    // streams are dropped by binary, as macOS drops them by bundle id. Gating on
+    // "not recording" was not enough: the renderer's level meter and its audio
+    // output outlive the recording by a moment, and that pair read as a
+    // two-way call from "Turingram-workspace".
     return {
-      mics: parseStreams(soText).filter(s => s.source === null || !monitorIdx.has(s.source)),
-      playback: parseStreams(siText),
+      mics: parseStreams(soText).filter(s => s.binary !== this.ownBinary && (s.source === null || !monitorIdx.has(s.source))),
+      playback: parseStreams(siText).filter(s => s.binary !== this.ownBinary),
     };
   }
 

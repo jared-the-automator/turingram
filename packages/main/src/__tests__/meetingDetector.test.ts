@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { promisify } from 'util';
 import {
   pickMeetingCandidate, parseStreams, appLabel, cleanTitle, parseWmctrl, pickTitle, MeetingDetector,
-  macBinary, parseMacSnapshot, windowsBinary, parseConsentStore, MacSource, WindowsSource,
+  macBinary, parseMacSnapshot, windowsBinary, parseConsentStore, MacSource, WindowsSource, PulseSource,
   type StreamInfo, type SignalSource,
 } from '../meetingDetector';
 
@@ -21,7 +21,9 @@ const h = vi.hoisted(() => {
   const spawned: InstanceType<typeof FakeChild>[] = [];
   // What `reg query` prints on the next WindowsSource poll.
   const reg = { stdout: '' };
-  return { FakeChild, spawned, reg };
+  // What each `pactl ...` command prints, for PulseSource.snapshot().
+  const pactl: Record<string, string> = {};
+  return { FakeChild, spawned, reg, pactl };
 });
 
 vi.mock('child_process', async (orig) => {
@@ -31,6 +33,9 @@ vi.mock('child_process', async (orig) => {
     spawn: (_cmd: string, args: string[]) => {
       const c = new h.FakeChild(); c.args = args ?? []; h.spawned.push(c); return c;
     },
+    exec: Object.assign(() => { /* only the promisified form is used */ }, {
+      [promisify.custom]: async (cmd: string) => ({ stdout: h.pactl[cmd] ?? '', stderr: '' }),
+    }),
     execFile: Object.assign(() => { /* only the promisified form is used */ }, {
       [promisify.custom]: async () => ({ stdout: h.reg.stdout, stderr: '' }),
     }),
@@ -378,5 +383,29 @@ describe('MeetingDetector with a platform source', () => {
     await vi.advanceTimersByTimeAsync(4000);
     expect(onDetected).toHaveBeenCalledTimes(1);
     d.stop();
+  });
+});
+
+describe('PulseSource', () => {
+  const stream = (n: number, binary: string, source?: number) =>
+    `${n === 1 ? '' : ''}#${n}\n${source !== undefined ? `\tSource: ${source}\n` : ''}\t\tapplication.process.id = "${100 + n}"\n\t\tapplication.process.binary = "${binary}"\n`;
+
+  it('never offers to record Turingram itself', async () => {
+    // After a recording: the level meter still holds the mic and a leaked
+    // AudioContext still plays. Same binary on both sides reads as two-way.
+    h.pactl['pactl list sources short'] = '1\talsa_input.pci\tPipeWire\n';
+    h.pactl['pactl list source-outputs'] = 'Source Output ' + stream(1, 'turingram-workspace', 1);
+    h.pactl['pactl list sink-inputs'] = 'Sink Input ' + stream(2, 'turingram-workspace');
+    const snap = await new PulseSource('turingram-workspace').snapshot();
+    expect(snap).toEqual({ mics: [], playback: [] });
+    expect(pickMeetingCandidate(snap.mics, snap.playback)).toBeNull();
+  });
+
+  it('still sees other apps', async () => {
+    h.pactl['pactl list sources short'] = '1\talsa_input.pci\tPipeWire\n';
+    h.pactl['pactl list source-outputs'] = 'Source Output ' + stream(1, 'chrome', 1);
+    h.pactl['pactl list sink-inputs'] = 'Sink Input ' + stream(2, 'chrome');
+    const snap = await new PulseSource('turingram-workspace').snapshot();
+    expect(pickMeetingCandidate(snap.mics, snap.playback)?.binary).toBe('chrome');
   });
 });

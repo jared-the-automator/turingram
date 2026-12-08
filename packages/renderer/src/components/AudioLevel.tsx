@@ -11,12 +11,17 @@ export default function AudioLevel() {
   useEffect(() => {
     activeRef.current = true;
     let stream: MediaStream | null = null;
+    // Closed on unmount. An unclosed context keeps a playback stream open in
+    // PipeWire for the life of the app, one per recording, and that stream plus
+    // this component's mic capture made the meeting detector offer to record
+    // Turingram itself.
+    let ctx: AudioContext | null = null;
 
     navigator.mediaDevices.getUserMedia({ audio: true, video: false })
       .then(s => {
         if (!activeRef.current) { s.getTracks().forEach(t => t.stop()); return; }
         stream = s;
-        const ctx = new AudioContext();
+        ctx = new AudioContext();
         const source = ctx.createMediaStreamSource(s);
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
@@ -44,6 +49,7 @@ export default function AudioLevel() {
       if (intervalRef.current) clearInterval(intervalRef.current);
       analyserRef.current = null;
       stream?.getTracks().forEach(t => t.stop());
+      void ctx?.close().catch(() => { /* already closed */ });
     };
   }, []);
 
